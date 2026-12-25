@@ -179,8 +179,12 @@ def get_contribution_margin():
 
                 FROM delivered_orders
 
-                WHERE created_at_ist >= '2026-09-28'
-            ),
+                WHERE CAST(
+                    TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+                    AT TIME ZONE 'Asia/Kolkata'
+                    AS DATE
+                ) >= DATE '2026-09-28'
+            ),    
 
             order_costs AS (
                 SELECT
