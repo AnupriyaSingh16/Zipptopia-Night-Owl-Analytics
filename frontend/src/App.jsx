@@ -789,9 +789,6 @@ function App() {
                 <span className="night-share-note">
                   Of all delivered orders placed between 12 AM – 4 AM
                 </span>
-                <p style={{ color: "red", fontSize: "20px" }}>
-                  NIGHT SHARE TEST
-                </p>
               </div>
               {timeData.map((item) => (
                 <div className="time-row night-time-row" key={item.time_category}>

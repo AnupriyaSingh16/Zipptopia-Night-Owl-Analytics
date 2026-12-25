@@ -2499,6 +2499,7 @@ footer {
     display: none;
   }
 }
+
 .night-share-card {
   display: flex;
   justify-content: space-between;
@@ -2523,14 +2524,25 @@ footer {
 }
 
 .night-share-card strong {
-  font-size: 26px;
-  color: var(--text-primary, #1f2937);
+  display: block !important;
+  font-size: 30px !important;
+  font-weight: 800 !important;
+  color: #204b3b !important;
+  -webkit-text-fill-color: #204b3b !important;
+  opacity: 1 !important;
+  visibility: visible !important;
 }
 
 .night-share-note {
   font-size: 12px;
   color: var(--text-secondary, #64748b);
   text-align: right;
+}
+
+.night-share-card div span,
+.night-share-note {
+  color: #526b60 !important;
+  opacity: 1 !important;
 }
 
 @media (max-width: 600px) {
@@ -2543,6 +2555,7 @@ footer {
     text-align: left;
   }
 }
+
 .api-status {
   display: inline-flex;
   align-items: center;
