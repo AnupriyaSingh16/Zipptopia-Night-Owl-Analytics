@@ -838,7 +838,14 @@ function App() {
               <div className="night-economics-card night-economics">
                 <span className="economics-icon">🌙</span>
                 <span className="summary-label">NIGHT CONTRIBUTION / ORDER</span>
-                <strong className="negative">{formatINR(nightMargin)}</strong>
+                <strong className="negative">
+                  {Number(nightMargin).toLocaleString("en-IN", {
+                    style: "currency",
+                    currency: "INR",
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </strong>
                 <span className="economics-caption">After fixed night-store costs</span>
               </div>
             </section>
