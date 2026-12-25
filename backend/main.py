@@ -891,3 +891,137 @@ def experiment_economics():
 
     finally:
         con.close()
+@app.get("/api/debug-night-orders")
+def debug_night_orders():
+    con = get_connection()
+
+    try:
+        return con.execute("""
+        SELECT
+    COUNT(*) AS total_rows,
+
+    MIN(CAST(
+        TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+        AT TIME ZONE 'Asia/Kolkata' AS DATE
+    )) AS earliest_date,
+
+    MAX(CAST(
+        TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+        AT TIME ZONE 'Asia/Kolkata' AS DATE
+    )) AS latest_date
+
+FROM delivered_orders
+        """).fetchone()
+
+    finally:
+        con.close()
+
+@app.get("/api/debug-missing-hours")
+def debug_missing_hours():
+    con = get_connection()
+
+    try:
+        rider_path = (
+            BASE_DIR / "cost_rider_by_hour.csv"
+        ).as_posix()
+
+        result = con.execute(f"""
+            WITH orders AS (
+                SELECT
+                    EXTRACT(
+                        HOUR FROM timezone(
+                            'Asia/Kolkata',
+                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+                        )
+                    ) AS order_hour
+                FROM delivered_orders
+                WHERE created_at_ist >= '2026-09-28'
+            )
+
+            SELECT
+                order_hour,
+                COUNT(*) AS order_count
+            FROM orders
+            WHERE order_hour NOT IN (
+                SELECT hour
+                FROM read_csv_auto('{rider_path}')
+            )
+            GROUP BY order_hour
+            ORDER BY order_hour
+        """).fetchall()
+
+        return {"missing_hours": result}
+
+    finally:
+        con.close()
+
+@app.get("/api/debug-null-hours")
+def debug_null_hours():
+    con = get_connection()
+
+    try:
+        result = con.execute("""
+            SELECT
+                COUNT(*) AS total_rows,
+
+                COUNT(*) FILTER (
+                    WHERE TRY_CAST(
+                        created_at_ist AS TIMESTAMPTZ
+                    ) IS NULL
+                ) AS invalid_timestamps,
+
+                COUNT(*) FILTER (
+                    WHERE EXTRACT(
+                        HOUR FROM timezone(
+                            'Asia/Kolkata',
+                            TRY_CAST(
+                                created_at_ist AS TIMESTAMPTZ
+                            )
+                        )
+                    ) IS NULL
+                ) AS null_hours
+
+            FROM delivered_orders
+
+            WHERE created_at_ist >= '2026-09-28'
+        """).fetchone()
+
+        return {
+            "total_rows": result[0],
+            "invalid_timestamps": result[1],
+            "null_hours": result[2]
+        }
+
+    finally:
+        con.close()
+@app.get("/api/debug-database")
+def debug_database():
+    con = get_connection()
+
+    try:
+        return con.execute("""
+            SELECT
+                COUNT(*) AS total_orders,
+
+                COUNT(*) FILTER (
+                    WHERE EXTRACT(
+                        HOUR FROM timezone(
+                            'Asia/Kolkata',
+                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+                        )
+                    ) < 4
+                    AND CAST(
+                        TRY_CAST(created_at_ist AS TIMESTAMPTZ)
+                        AT TIME ZONE 'Asia/Kolkata'
+                        AS DATE
+                    ) >= DATE '2026-09-28'
+                ) AS launch_night_orders,
+
+                MIN(created_at_ist) AS first_order,
+                MAX(created_at_ist) AS last_order
+
+            FROM delivered_orders
+        """).fetchone()
+
+    finally:
+        con.close()
