@@ -1,7 +1,8 @@
 
 import { useEffect, useState } from "react";
 import axios from "axios";
-
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   LayoutDashboard,
   ShoppingBag,
@@ -10,12 +11,15 @@ import {
   Sun,
   FlaskConical,
   TrendingUp,
+  Users,
   Clock3,
   IndianRupee,
   RefreshCw,
   Truck,
   Store,
   Sparkles,
+  MessageCircle,
+  Trash2,
 } from "lucide-react";
 
 import {
@@ -128,7 +132,7 @@ function App() {
   const [cities, setCities] = useState([]);
   const [timeData, setTimeData] = useState([]);
   const [margin, setMargin] = useState(null);
-
+  const [repeatRate, setRepeatRate] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -145,6 +149,31 @@ function App() {
   }, [isDarkMode]);
   const [activePage, setActivePage] = useState("overview");
 
+  const [filters, setFilters] = useState({
+    city: "All",
+    hour_band: "All",
+    week: "All",
+    experiment_group: "All",
+  });
+
+  const [chatMessages, setChatMessages] = useState([
+    {
+      role: "assistant",
+      content: "Hey! I'm Zippto AI 👋 Ask me anything about Zippto's business performance."
+    }
+  ]);
+
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const [nightBehaviour, setNightBehaviour] = useState(null);
+  const [nightForecast, setNightForecast] = useState(null);
+  
+  const [filterOptions, setFilterOptions] = useState({
+    weeks: [],
+    cities: [],
+    experiment_groups: [],
+  });
   /* FETCH DASHBOARD DATA */
 
   const loadDashboard = async () => {
@@ -152,17 +181,22 @@ function App() {
       setLoading(true);
       setError("");
 
-      const [k, c, t, m] = await Promise.all([
-        axios.get(`${API}/api/kpis`),
-        axios.get(`${API}/api/city-performance`),
-        axios.get(`${API}/api/time-performance`),
-        axios.get(`${API}/api/contribution-margin`),
+      const [k, c, t, m, options, repeat] = await Promise.all([
+        axios.get(`${API}/api/kpis`, { params: filters }),
+        axios.get(`${API}/api/city-performance`, { params: filters }),
+        axios.get(`${API}/api/time-performance`, { params: filters }),
+        axios.get(`${API}/api/contribution-margin`, { params: filters }),
+        axios.get(`${API}/api/filter-options`),
+        axios.get(`${API}/api/repeat-rate`, { params: filters }),
       ]);
 
       setKpis(k.data);
       setCities(c.data);
       setTimeData(t.data);
       setMargin(m.data);
+
+      setFilterOptions(options.data);
+      setRepeatRate(repeat.data);
 
     } catch (err) {
       setError("Unable to connect to the analytics API.");
@@ -172,10 +206,63 @@ function App() {
       setLoading(false);
     }
   };
+  
+  const fetchBonusAnalytics = async () => {
+    try {
+      const [behaviour, forecast] = await Promise.all([
+        axios.get(`${API}/api/night-customer-behaviour`),
+        axios.get(`${API}/api/night-demand-forecast`),
+      ]);
+
+      setNightBehaviour(behaviour.data);
+      setNightForecast(forecast.data);
+
+    } catch (err) {
+      console.error("Bonus analytics error:", err);
+    }
+  };
+  const sendChatMessage = async () => {
+    const question = chatInput.trim();
+
+    if (!question || chatLoading) return;
+
+    setChatMessages((prev) => [
+      ...prev,
+      { role: "user", content: question }
+    ]);
+
+    setChatInput("");
+    setChatError("");
+    setChatLoading(true);
+
+    try {
+      const response = await fetch(`${API}/api/ai-chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to get a response.");
+      }
+
+      setChatMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: data.answer }
+      ]);
+    } catch (error) {
+      setChatError(error.message || "Something went wrong. Please try again.");
+    } finally {
+      setChatLoading(false);
+    }
+  };
 
   useEffect(() => {
     loadDashboard();
-  }, []);
+    fetchBonusAnalytics();
+  }, [filters]);
 
   /* FORMATTING */
 
@@ -231,6 +318,15 @@ function App() {
       icon: TrendingUp,
       note: "Per delivered order",
       color: "blue",
+    },
+    {
+      title: "Repeat Customer Rate",
+      value: repeatRate
+        ? `${repeatRate.repeat_rate}%`
+        : "—",
+      icon: Users,
+      note: `${repeatRate?.repeat_customers ?? 0} repeat customers`,
+      color: "b"
     },
     {
       title: "Night Orders",
@@ -319,7 +415,15 @@ function App() {
             <FlaskConical size={18} />
             Experiment
           </button>
-
+          <button
+            className={`nav-item ${
+              activePage === "ai-chat" ? "active" : ""
+            }`}
+            onClick={() => setActivePage("ai-chat")}
+          >
+            <MessageCircle size={18} />
+            AI Data Chat
+          </button>
         </nav>
 
         <div className="sidebar-city">
@@ -399,6 +503,68 @@ function App() {
 
       </header>
 
+      <div className="filter-bar">
+        <div className="filter-control">
+          <label>City</label>
+          <select
+            value={filters.city}
+            onChange={(e) =>
+              setFilters(prev => ({ ...prev, city: e.target.value }))
+            }
+          >
+            <option value="All">All Cities</option>
+            {filterOptions.cities.map(city => (
+              <option key={city} value={city}>{city}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="filter-control">
+          <label>Hour Band</label>
+          <select
+            value={filters.hour_band}
+            onChange={(e) =>
+              setFilters(prev => ({ ...prev, hour_band: e.target.value }))
+            }
+          >
+            <option value="All">All Hours</option>
+            <option value="Night">Night (00–03)</option>
+            <option value="Early Morning">Early Morning (04–05)</option>
+            <option value="Day">Day (06–21)</option>
+            <option value="Late Evening">Late Evening (22–23)</option>
+          </select>
+        </div>
+
+        <div className="filter-control">
+          <label>Week</label>
+          <select
+            value={filters.week}
+            onChange={(e) =>
+              setFilters(prev => ({ ...prev, week: e.target.value }))
+            }
+          >
+            <option value="All">All Weeks</option>
+            {filterOptions.weeks.map(week => (
+              <option key={week} value={week}>Week of {week}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="filter-control">
+          <label>Experiment Group</label>
+          <select
+            value={filters.experiment_group}
+            onChange={(e) =>
+              setFilters(prev => ({ ...prev, experiment_group: e.target.value }))
+            }
+          >
+            <option value="All">All Groups</option>
+            {filterOptions.experiment_groups.map(group => (
+              <option key={group} value={group}>{group}</option>
+            ))}
+          </select>
+        </div>
+      </div>
 
         {/* OVERVIEW PAGE */}
 
@@ -501,6 +667,67 @@ function App() {
                 );
               })}
             </section>
+            <section className="bonus-analytics-section">
+              <div className="section-heading">
+                <div>
+                  <span className="section-eyebrow">
+                    BONUS INTELLIGENCE
+                  </span>
+                  <h2>Night Owl Insights</h2>
+                  <p>Explore customer behaviour and predict night demand.</p>
+                </div>
+              </div>
+
+              <div className="bonus-grid">
+                <div className="bonus-card">
+                  <div className="bonus-card-top">
+                    <span>🌙 Night Customer Behaviour</span>
+                    <Users size={20} />
+                  </div>
+
+                  <h3>
+                    {nightBehaviour
+                      ? `${nightBehaviour.daytime_overlap_percentage}%`
+                      : "—"}
+                  </h3>
+
+                  <p>
+                    Night customers who also order during daytime
+                  </p>
+
+                  <small>
+                    {nightBehaviour?.also_daytime_customers?.toLocaleString("en-IN") ?? "—"}
+                    {" "}of{" "}
+                    {nightBehaviour?.night_customers?.toLocaleString("en-IN") ?? "—"}
+                    {" "}customers
+                  </small>
+                </div>
+
+                <div className="bonus-card">
+                  <div className="bonus-card-top">
+                    <span>📈 Night Demand Forecast</span>
+                    <TrendingUp size={20} />
+                  </div>
+
+                  <h3>
+                    {nightForecast
+                      ? nightForecast.moving_average_forecast.toLocaleString("en-IN")
+                      : "—"}
+                  </h3>
+
+                  <p>
+                    Forecasted night orders for the next week
+                  </p>
+
+                  <small>
+                    Linear trend forecast:{" "}
+                    {nightForecast?.linear_trend_forecast?.toLocaleString("en-IN") ?? "—"}
+                    {" "}orders
+                  </small>
+                </div>
+              </div>
+            </section>
+
           </>
         )}
 
@@ -596,22 +823,46 @@ function App() {
 
               <div className="panel-heading">
                 <div>
-                  <span className="panel-kicker">CITY RANKINGS</span>
-                  <h3>🏙️ The Neighbourhood Leaderboard</h3>
-                  <p>Discover which cities are powering Zippto</p>
+                  <span className="panel-kicker">
+                    {filters.city === "All" ? "CITY RANKINGS" : "CITY OVERVIEW"}
+                  </span>
+
+                  <h3>
+                    {filters.city === "All"
+                      ? "🏙️ The Neighbourhood Leaderboard"
+                      : `📍 ${filters.city} Snapshot`}
+                  </h3>
+
+                  <p>
+                    {filters.city === "All"
+                      ? "Discover which cities are powering Zippto"
+                      : `Performance overview for ${filters.city} based on the selected filters.`}
+                  </p>
                 </div>
               </div>
 
               <div className="city-highlight-grid">
 
                 <div className="city-highlight-card">
-                  <span>🏆 TOP PERFORMING CITY</span>
+                  <span>
+                    {filters.city === "All"
+                      ? "🏆 TOP PERFORMING CITY"
+                      : "📍 SELECTED CITY"}
+                  </span>
+
                   <h2>
-                    {[...cities].sort(
-                      (a, b) => b.total_gmv - a.total_gmv
-                    )[0]?.city}
+                    {filters.city === "All"
+                      ? [...cities].sort(
+                          (a, b) => b.total_gmv - a.total_gmv
+                        )[0]?.city
+                      : filters.city}
                   </h2>
-                  <p>Highest GMV contribution</p>
+
+                  <p>
+                    {filters.city === "All"
+                      ? "Highest GMV contribution"
+                      : "Viewing selected city performance"}
+                  </p>
                 </div>
 
                 <div className="city-highlight-card">
@@ -647,7 +898,19 @@ function App() {
                     );
 
                     return (
-                      <div className="leaderboard-row" key={city.city}>
+                      <div
+                        className={`leaderboard-row ${filters.city === city.city ? "selected-city" : ""}`}
+                        key={city.city}
+                        onClick={() => {
+                          setFilters(prev => ({
+                            ...prev,
+                            city: prev.city === city.city ? "All" : city.city
+                          }));
+                          setActivePage("overview");
+                        }}
+                        title={`Click to view ${city.city} analytics`}
+                        style={{ cursor: "pointer" }}
+                      >
 
                         <div className="leaderboard-city">
                           <span className="city-rank">
@@ -730,7 +993,11 @@ function App() {
                 <h2>Life after dark</h2>
                 <p>How the night shift compares with daytime operations.</p>
               </div>
-              <span className="date-label">16-week performance</span>
+              <span className="date-label">
+                {filters.city === "All" ? "All Cities" : filters.city}
+                {" · "}
+                {filters.week === "All" ? "16-week performance" : `Week of ${filters.week}`}
+              </span>
             </div>
 
             <section className="night-summary-grid">
@@ -1126,7 +1393,109 @@ function App() {
             </div>
           </>
         )}
+        {activePage === "ai-chat" && (
+          <section className="panel">
+            <div className="panel-heading">
+              <div>
+                <span className="panel-kicker">ZIPPTOPIA INTELLIGENCE</span>
+                <h2>Ask Zippto AI</h2>
+                <p>Your AI-powered analytics assistant</p>
+              </div>
+              <div className="panel-icon">
+                <MessageCircle size={22} />
+              </div>
+            </div>
 
+            <div className="ai-chat-box">
+              <div className="chat-toolbar">
+                <span>💬 Your conversation</span>
+
+                <button
+                  onClick={() => {
+                    setChatMessages([
+                      {
+                        role: "assistant",
+                        content: "Hey! I'm Zippto AI 👋 Ask me anything about Zippto's business performance."
+                      }
+                    ]);
+                    setChatInput("");
+                    setChatError("");
+                  }}
+                >
+                  <Trash2 size={15} /> Clear chat
+                </button>
+              </div>
+              <div className="ai-suggestions">
+                <p>✨ Try asking:</p>
+                {[
+                  "Compare day and night performance",
+                  "Which city is least profitable at night?",
+                  "What is the night repeat customer rate?",
+                  "How did the free delivery experiment perform?",
+                  "Compare day and night refund rates"
+                ].map((question, index) => (
+                  <button
+                    key={index}
+                    onClick={() => setChatInput(question)}
+                  >
+                    {question}
+                  </button>
+                ))}
+              </div>
+              <div className="ai-messages">
+                {chatMessages.map((message, index) => (
+                  <div
+                    key={index}
+                    className={`chat-message ${message.role}`}
+                  >
+                    <div className="chat-avatar">
+                      {message.role === "assistant" ? "🤖" : "👤"}
+                    </div>
+                    <div className="chat-bubble markdown-content">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {message.content}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
+                ))}
+
+                {chatLoading && (
+                  <div className="chat-message assistant">
+                    <div className="chat-avatar">🤖</div>
+                    <div className="chat-bubble typing">
+                      Zippto AI is thinking...
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {chatError && (
+                <p className="chat-error">{chatError}</p>
+              )}
+
+              <div className="ai-input-row">
+                <input
+                  type="text"
+                  placeholder="Ask about night orders, AOV, contribution..."
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") sendChatMessage();
+                  }}
+                  disabled={chatLoading}
+                />
+
+                <button
+                  className="primary-button"
+                  onClick={sendChatMessage}
+                  disabled={chatLoading || !chatInput.trim()}
+                >
+                  {chatLoading ? "Thinking..." : "Ask AI"}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}      
 
         {/* FOOTER */}
 

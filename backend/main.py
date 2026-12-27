@@ -1,8 +1,24 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from typing import Optional
 from fastapi.middleware.cors import CORSMiddleware
 import duckdb
 from pathlib import Path
+import os
+from groq import Groq
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+groq_client = (
+    Groq(api_key=GROQ_API_KEY)
+    if GROQ_API_KEY
+    else None
+)
+
+print("Groq API Key loaded:", bool(GROQ_API_KEY))
+print("Groq Client ready:", groq_client is not None)
 
 app = FastAPI(title="Zippto Analytics API")
 
@@ -17,6 +33,63 @@ app.add_middleware(
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "zippto.duckdb"
 
+
+def build_filter_conditions(
+    city=None,
+    hour_band=None,
+    week=None,
+    experiment_group=None
+):
+    conditions = ["1=1"]
+    params = []
+
+    if city and city != "All":
+        conditions.append("d.city_clean = ?")
+        params.append(city)
+
+    if hour_band and hour_band != "All":
+        if hour_band == "Night":
+            conditions.append("""
+                EXTRACT(HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata') BETWEEN 0 AND 3
+            """)
+        elif hour_band == "Early Morning":
+            conditions.append("""
+                EXTRACT(HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata') BETWEEN 4 AND 5
+            """)
+        elif hour_band == "Day":
+            conditions.append("""
+                EXTRACT(HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata') BETWEEN 6 AND 21
+            """)
+        elif hour_band == "Late Evening":
+            conditions.append("""
+                EXTRACT(HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata') BETWEEN 22 AND 23
+            """)
+
+    if week and week != "All":
+        conditions.append("""
+            CAST(
+                date_trunc(
+                    'week',
+                    d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                ) AS DATE
+            ) = CAST(? AS DATE)
+        """)
+        params.append(week)
+
+    if experiment_group and experiment_group != "All":
+        conditions.append("""
+            EXISTS (
+                SELECT 1
+                FROM experiment_assignment ea
+                WHERE ea.customer_id = d.customer_id
+                  AND ea.experiment_group = ?
+            )
+        """)
+        params.append(experiment_group)
+
+    return " AND ".join(conditions), params
+
+
 def get_connection():
     return duckdb.connect(str(DB_PATH), read_only=True)
 
@@ -25,45 +98,48 @@ def home():
     return {"message": "Zippto Analytics API is running!"}
 
 
+
 @app.get("/api/kpis")
-def get_kpis():
+def get_kpis(
+    city: Optional[str] = None,
+    hour_band: Optional[str] = None,
+    week: Optional[str] = None,
+    experiment_group: Optional[str] = None
+):
     con = get_connection()
 
     try:
-        result = con.execute("""
+        where_clause, params = build_filter_conditions(
+            city, hour_band, week, experiment_group
+        )
+    
+        query = f"""
             WITH order_data AS (
                 SELECT
-                    gmv,
+                    d.gmv,
                     EXTRACT(
-                        HOUR FROM timezone(
-                            'Asia/Kolkata',
-                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
-                        )
+                        HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
                     ) AS order_hour
-                FROM delivered_orders
+                FROM delivered_orders d
+                WHERE {where_clause}
             )
             SELECT
                 COUNT(*) AS total_orders,
                 ROUND(SUM(gmv), 2) AS total_gmv,
                 ROUND(AVG(gmv), 2) AS average_order_value,
-
-                COUNT(CASE
-                    WHEN order_hour >= 0 AND order_hour < 4
-                    THEN 1
-                END) AS night_orders,
-
-                COUNT(CASE
-                    WHEN order_hour >= 4
-                    THEN 1
-                END) AS day_orders
-
+                COUNT(CASE WHEN order_hour BETWEEN 0 AND 3 THEN 1 END)
+                    AS night_orders,
+                COUNT(CASE WHEN order_hour >= 4 THEN 1 END)
+                    AS day_orders
             FROM order_data
-        """).fetchone()
+        """
+
+        result = con.execute(query, params).fetchone()
 
         return {
             "total_orders": result[0],
-            "total_gmv": result[1],
-            "average_order_value": result[2],
+            "total_gmv": result[1] or 0,
+            "average_order_value": result[2] or 0,
             "night_orders": result[3],
             "day_orders": result[4]
         }
@@ -72,84 +148,106 @@ def get_kpis():
         con.close()
 
 
+
 @app.get("/api/city-performance")
-def get_city_performance():
+def get_city_performance(
+    city: Optional[str] = None,
+    hour_band: Optional[str] = None,
+    week: Optional[str] = None,
+    experiment_group: Optional[str] = None
+):
     con = get_connection()
 
     try:
-        result = con.execute("""
-            SELECT
-                city_clean AS city,
-                COUNT(*) AS total_orders,
-                ROUND(SUM(gmv), 2) AS total_gmv,
-                ROUND(AVG(gmv), 2) AS average_order_value
-            FROM delivered_orders
-            GROUP BY city_clean
-            ORDER BY total_gmv DESC
-        """).df()
+        where_clause, params = build_filter_conditions(
+            city, hour_band, week, experiment_group
+        )
 
+        query = f"""
+            SELECT
+                d.city_clean AS city,
+                COUNT(*) AS total_orders,
+                ROUND(SUM(d.gmv), 2) AS total_gmv,
+                ROUND(AVG(d.gmv), 2) AS average_order_value
+            FROM delivered_orders d
+            WHERE {where_clause}
+            GROUP BY d.city_clean
+            ORDER BY total_gmv DESC
+        """
+
+        result = con.execute(query, params).df()
         return result.to_dict(orient="records")
 
     finally:
         con.close()
 
+
+
 @app.get("/api/time-performance")
-def get_time_performance():
+def get_time_performance(
+    city: Optional[str] = None,
+    hour_band: Optional[str] = None,
+    week: Optional[str] = None,
+    experiment_group: Optional[str] = None
+):
     con = get_connection()
 
     try:
-        result = con.execute("""
+        where_clause, params = build_filter_conditions(
+            city, hour_band, week, experiment_group
+        )
+
+        query = f"""
             WITH order_data AS (
                 SELECT
-                    gmv,
-                    promised_minutes,
-                    delivered_minutes,
+                    d.gmv,
+                    d.promised_minutes,
+                    d.delivered_minutes,
                     EXTRACT(
-                        HOUR FROM timezone(
-                            'Asia/Kolkata',
-                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
-                        )
+                        HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
                     ) AS order_hour
-                FROM delivered_orders
+                FROM delivered_orders d
+                WHERE {where_clause}
             )
             SELECT
                 CASE
-                    WHEN order_hour < 4 THEN 'Night'
+                    WHEN order_hour BETWEEN 0 AND 3 THEN 'Night'
                     ELSE 'Day'
                 END AS time_category,
-
                 COUNT(*) AS total_orders,
                 ROUND(AVG(gmv), 2) AS average_order_value,
-
                 ROUND(
                     100.0 * COUNT(
                         CASE
                             WHEN delivered_minutes <= promised_minutes
                             THEN 1
                         END
-                    ) / COUNT(*), 2
+                    ) / NULLIF(COUNT(*), 0), 2
                 ) AS on_time_percentage
-
             FROM order_data
             GROUP BY time_category
             ORDER BY time_category
-        """).df()
+        """
 
+        result = con.execute(query, params).df()
         return result.to_dict(orient="records")
 
     finally:
         con.close()
 
 
-
 @app.get("/api/contribution-margin")
-def get_contribution_margin():
+def get_contribution_margin(
+    city: Optional[str] = None,
+    hour_band: Optional[str] = None,
+    week: Optional[str] = None,
+    experiment_group: Optional[str] = None
+):
     import json
 
     con = get_connection()
 
     try:
-        # Load cost assumptions
         with open(BASE_DIR / "cost_sheet.json", "r") as file:
             costs = json.load(file)
 
@@ -162,144 +260,223 @@ def get_contribution_margin():
         rider_path = (BASE_DIR / "cost_rider_by_hour.csv").as_posix()
         stores_path = (BASE_DIR / "stores.csv").as_posix()
 
-        # Calculate variable contribution margin
-        result = con.execute(f"""
-            WITH orders AS (
+        # Calculate calendar nights included in the filter.
+        if week and week != "All":
+            nights_query = """
                 SELECT
-                    gmv,
-                    discount,
-                    delivery_fee,
-
-                    EXTRACT(
-                        HOUR FROM timezone(
-                            'Asia/Kolkata',
-                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
-                        )
-                    ) AS order_hour
-
+                    GREATEST(
+                        0,
+                        DATEDIFF(
+                            'day',
+                            GREATEST(
+                                DATE '2026-09-28',
+                                CAST(? AS DATE)
+                            ),
+                            LEAST(
+                                MAX(
+                                    CAST(
+                                        created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                                        AS DATE
+                                    )
+                                ),
+                                CAST(? AS DATE) + INTERVAL 6 DAY
+                            )
+                        ) + 1
+                    )
                 FROM delivered_orders
-
-                WHERE CAST(
-                    TRY_CAST(created_at_ist AS TIMESTAMPTZ)
-                    AT TIME ZONE 'Asia/Kolkata'
-                    AS DATE
-                ) >= DATE '2026-09-28'
-            ),    
-
-            order_costs AS (
+            """
+            date_params = [week, week]
+        else:
+            nights_query = """
                 SELECT
-                    CASE
-                        WHEN o.order_hour < 4 THEN 'Night'
-                        ELSE 'Day'
-                    END AS time_category,
+                    DATEDIFF(
+                        'day',
+                        DATE '2026-09-28',
+                        MAX(
+                            CAST(
+                                created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                                AS DATE
+                            )
+                        )
+                    ) + 1
+                FROM delivered_orders
+            """
+            date_params = []
 
-                    o.gmv,
-                    o.discount,
-                    o.delivery_fee,
-                    r.rider_cost_per_order
+        calendar_nights = int(
+            con.execute(nights_query, date_params).fetchone()[0] or 0
+        )
 
-                FROM orders o
+        # Fixed-cost allocation conditions.
+        allocation_conditions, allocation_params = build_filter_conditions(
+            city=city,
+            week=week
+        )
 
-                JOIN read_csv_auto('{rider_path}') r
-                    ON o.order_hour = r.hour
-            )
+        allocation_conditions += """
+            AND CAST(
+                d.created_at_ist AT TIME ZONE 'Asia/Kolkata' AS DATE
+            ) >= DATE '2026-09-28'
+        """
 
+        allocation_query = f"""
             SELECT
-                time_category,
+                d.city_clean AS city,
+                COUNT(*) AS night_orders
+            FROM delivered_orders d
+            WHERE {allocation_conditions}
+              AND EXTRACT(
+                  HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
+              ) BETWEEN 0 AND 3
+            GROUP BY d.city_clean
+        """
 
-                COUNT(*) AS total_orders,
+        allocation_data = con.execute(
+            allocation_query, allocation_params
+        ).df()
 
-                ROUND(SUM(
-                    {gross_margin} * (gmv - discount)
-                    + delivery_fee
-                    - rider_cost_per_order
-                    - {packaging_cost}
-                ), 2) AS variable_margin,
-
-                ROUND(AVG(
-                    {gross_margin} * (gmv - discount)
-                    + delivery_fee
-                    - rider_cost_per_order
-                    - {packaging_cost}
-                ), 2) AS variable_margin_per_order
-
-            FROM order_costs
-
-            GROUP BY time_category
-            ORDER BY time_category
-
-        """).df()
-
-        # Count night-enabled stores by city
+        # Count night-enabled stores in each city.
         store_info = con.execute(f"""
             SELECT
                 city,
                 COUNT(*) AS enabled_stores
-
             FROM read_csv_auto('{stores_path}')
-
             WHERE night_enabled = true
-
             GROUP BY city
         """).df()
 
-        # Calculate number of calendar nights since launch
-        date_range = con.execute("""
+        stores_by_city = dict(zip(
+            store_info["city"],
+            store_info["enabled_stores"]
+        ))
+
+        allocation_by_city = {}
+
+        for _, row in allocation_data.iterrows():
+            city_name = row["city"]
+            order_count = int(row["night_orders"])
+            enabled_stores = int(stores_by_city.get(city_name, 0))
+
+            fixed_cost = (
+                enabled_stores * calendar_nights * night_store_cost
+            )
+
+            allocation_by_city[city_name] = {
+                "night_orders": order_count,
+                "fixed_cost": fixed_cost,
+                "cost_per_order": (
+                    fixed_cost / order_count if order_count else 0
+                )
+            }
+
+        # Apply all selected filters to displayed orders.
+        where_clause, params = build_filter_conditions(
+            city, hour_band, week, experiment_group
+        )
+
+        where_clause += """
+            AND CAST(
+                d.created_at_ist AT TIME ZONE 'Asia/Kolkata' AS DATE
+            ) >= DATE '2026-09-28'
+        """
+
+        query = f"""
             SELECT
-                DATEDIFF(
-                    'day',
-                    DATE '2026-09-28',
-                    MAX(
-                        CAST(
-                            TRY_CAST(created_at_ist AS TIMESTAMPTZ)
-                            AT TIME ZONE 'Asia/Kolkata'
-                            AS DATE
-                        )
-                    )
-                ) + 1
+                d.city_clean AS city,
+                CASE
+                    WHEN EXTRACT(
+                        HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                    ) BETWEEN 0 AND 3 THEN 'Night'
+                    ELSE 'Day'
+                END AS time_category,
 
-            FROM delivered_orders
-        """).fetchone()[0]
+                COUNT(*) AS total_orders,
 
-        enabled_store_count = int(store_info["enabled_stores"].sum())
+                SUM(
+                    {gross_margin} * (d.gmv - d.discount)
+                    + d.delivery_fee
+                    - r.rider_cost_per_order
+                    - {packaging_cost}
+                ) AS variable_margin
 
-        total_store_nights = enabled_store_count * date_range
+            FROM delivered_orders d
 
-        total_fixed_cost = (
-            total_store_nights * night_store_cost
+            JOIN read_csv_auto('{rider_path}') r
+                ON EXTRACT(
+                    HOUR FROM d.created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                ) = r.hour
+
+            WHERE {where_clause}
+
+            GROUP BY d.city_clean, time_category
+            ORDER BY d.city_clean, time_category
+        """
+
+        result = con.execute(query, params).df()
+
+        performance = []
+        total_night_orders = 0
+        total_night_variable = 0
+        total_night_fixed = 0
+
+        for _, row in result.iterrows():
+            city_name = row["city"]
+            category = row["time_category"]
+            order_count = int(row["total_orders"])
+            variable = float(row["variable_margin"])
+
+            fixed = 0
+
+            if category == "Night":
+                allocation = allocation_by_city.get(city_name, {})
+                cost_per_order = allocation.get("cost_per_order", 0)
+                fixed = cost_per_order * order_count
+
+                total_night_orders += order_count
+                total_night_variable += variable
+                total_night_fixed += fixed
+
+            performance.append({
+                "city": city_name,
+                "time_category": category,
+                "total_orders": order_count,
+                "variable_margin": round(variable, 2),
+                "variable_margin_per_order": round(
+                    variable / order_count, 2
+                ) if order_count else 0,
+                "fixed_cost": round(fixed, 2),
+                "fixed_cost_per_order": round(
+                    fixed / order_count, 2
+                ) if order_count else 0,
+                "final_contribution_margin": round(
+                    variable - fixed, 2
+                ),
+                "final_margin_per_order": round(
+                    (variable - fixed) / order_count, 2
+                ) if order_count else 0
+            })
+
+        total_fixed_cost = sum(
+            item["fixed_cost"]
+            for item in allocation_by_city.values()
         )
 
-        # Extract night contribution values
-        night_row = result[
-            result["time_category"] == "Night"
-        ].iloc[0]
-
-        night_orders = int(night_row["total_orders"])
-
-        night_variable_margin = float(
-            night_row["variable_margin"]
+        total_enabled_stores = sum(
+            stores_by_city.get(name, 0)
+            for name in allocation_by_city
         )
 
-        # Final night contribution after fixed store costs
         final_night_margin = (
-            night_variable_margin - total_fixed_cost
-        )
-
-        night_fixed_cost_per_order = (
-            total_fixed_cost / night_orders
-        )
-
-        final_night_margin_per_order = (
-            final_night_margin / night_orders
+            total_night_variable - total_night_fixed
         )
 
         return {
-            "performance": result.to_dict(orient="records"),
+            "performance": performance,
 
             "fixed_cost_details": {
-                "night_enabled_stores": enabled_store_count,
-                "calendar_nights": date_range,
-                "total_store_nights": total_store_nights,
+                "night_enabled_stores": total_enabled_stores,
+                "calendar_nights": calendar_nights,
+                "total_store_nights": total_enabled_stores * calendar_nights,
                 "cost_per_store_per_night": night_store_cost,
                 "total_fixed_night_store_cost": round(
                     total_fixed_cost, 2
@@ -307,19 +484,17 @@ def get_contribution_margin():
             },
 
             "night_final_economics": {
-                "night_orders": night_orders,
-                "variable_margin": round(
-                    night_variable_margin, 2
-                ),
+                "night_orders": total_night_orders,
+                "variable_margin": round(total_night_variable, 2),
                 "fixed_cost_per_order": round(
-                    night_fixed_cost_per_order, 2
-                ),
+                    total_night_fixed / total_night_orders, 2
+                ) if total_night_orders else 0,
                 "final_contribution_margin": round(
                     final_night_margin, 2
                 ),
                 "final_margin_per_order": round(
-                    final_night_margin_per_order, 2
-                )
+                    final_night_margin / total_night_orders, 2
+                ) if total_night_orders else 0
             },
 
             "night_enabled_stores_by_city":
@@ -328,6 +503,8 @@ def get_contribution_margin():
 
     finally:
         con.close()
+
+
 
 @app.get("/api/night-repeat-rate")
 def get_night_repeat_rate():
@@ -380,6 +557,60 @@ def get_night_repeat_rate():
             "night_customers": result[0],
             "repeat_customers": result[1],
             "repeat_rate_percentage": result[2]
+        }
+
+    finally:
+        con.close()
+
+@app.get("/api/night-customer-behaviour")
+def night_customer_behaviour():
+    con = get_connection()
+
+    try:
+        result = con.execute("""
+            WITH night_customers AS (
+                SELECT DISTINCT customer_id
+                FROM delivered_orders
+                WHERE EXTRACT(
+                    HOUR FROM created_at_ist
+                    AT TIME ZONE 'Asia/Kolkata'
+                ) BETWEEN 0 AND 3
+            ),
+
+            day_customers AS (
+                SELECT DISTINCT customer_id
+                FROM delivered_orders
+                WHERE EXTRACT(
+                    HOUR FROM created_at_ist
+                    AT TIME ZONE 'Asia/Kolkata'
+                ) BETWEEN 4 AND 23
+            )
+
+            SELECT
+                COUNT(*) AS night_customers,
+
+                COUNT(*) FILTER (
+                    WHERE d.customer_id IS NOT NULL
+                ) AS also_daytime_customers,
+
+                ROUND(
+                    100.0 * COUNT(*) FILTER (
+                        WHERE d.customer_id IS NOT NULL
+                    ) / NULLIF(COUNT(*), 0),
+                    2
+                ) AS daytime_overlap_percentage
+
+            FROM night_customers n
+
+            LEFT JOIN day_customers d
+                ON n.customer_id = d.customer_id
+
+        """).fetchone()
+
+        return {
+            "night_customers": result[0],
+            "also_daytime_customers": result[1],
+            "daytime_overlap_percentage": result[2]
         }
 
     finally:
@@ -892,6 +1123,422 @@ def experiment_economics():
         """).df()
 
         return result.to_dict(orient="records")
+
+    finally:
+        con.close()
+
+@app.get("/api/filter-options")
+def get_filter_options():
+    con = get_connection()
+
+    try:
+        weeks = con.execute("""
+            SELECT DISTINCT
+                CAST(
+                    date_trunc(
+                        'week',
+                        created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                    ) AS DATE
+                ) AS week_start
+            FROM delivered_orders
+            ORDER BY week_start
+        """).fetchall()
+
+        cities = con.execute("""
+            SELECT DISTINCT city_clean
+            FROM delivered_orders
+            ORDER BY city_clean
+        """).fetchall()
+
+        groups = con.execute("""
+            SELECT DISTINCT experiment_group
+            FROM experiment_assignment
+            ORDER BY experiment_group
+        """).fetchall()
+
+        return {
+            "weeks": [str(row[0]) for row in weeks],
+            "cities": [row[0] for row in cities],
+            "experiment_groups": [row[0] for row in groups]
+        }
+
+    finally:
+        con.close()
+
+
+@app.get("/api/repeat-rate")
+def get_repeat_rate(
+    city: Optional[str] = None,
+    hour_band: Optional[str] = None,
+    week: Optional[str] = None,
+    experiment_group: Optional[str] = None
+):
+    con = get_connection()
+
+    try:
+        where_clause, params = build_filter_conditions(
+            city, hour_band, week, experiment_group
+        )
+
+        query = f"""
+            WITH customer_orders AS (
+                SELECT
+                    d.customer_id,
+                    COUNT(*) AS order_count
+                FROM delivered_orders d
+                WHERE {where_clause}
+                GROUP BY d.customer_id
+            )
+            SELECT
+                COUNT(*) AS total_customers,
+                COUNT(
+                    CASE WHEN order_count >= 2 THEN 1 END
+                ) AS repeat_customers
+            FROM customer_orders
+        """
+
+        result = con.execute(query, params).fetchone()
+
+        total_customers = result[0] or 0
+        repeat_customers = result[1] or 0
+
+        return {
+            "total_customers": total_customers,
+            "repeat_customers": repeat_customers,
+            "repeat_rate": round(
+                repeat_customers / total_customers * 100, 2
+            ) if total_customers else 0
+        }
+
+    finally:
+        con.close()
+
+
+from pydantic import BaseModel
+
+
+class ChatRequest(BaseModel):
+    question: str
+
+
+@app.post("/api/ai-chat")
+def ai_chat(request: ChatRequest):
+    if not groq_client:
+        raise HTTPException(
+            status_code=500,
+            detail="Groq API key not configured"
+        )
+
+    conn = get_connection()
+
+    try:
+        # 1. Overall business performance
+        overall = conn.execute("""
+            SELECT
+                COUNT(*) AS total_orders,
+                ROUND(SUM(gmv), 2) AS total_gmv,
+                ROUND(AVG(gmv), 2) AS overall_aov,
+                COUNT(DISTINCT customer_id) AS customers
+            FROM delivered_orders
+        """).fetchone()
+
+        # 2. Day vs night performance
+        time_performance = conn.execute("""
+            SELECT
+                CASE
+                    WHEN EXTRACT(HOUR FROM created_at_ist
+                        AT TIME ZONE 'Asia/Kolkata') < 4
+                    THEN 'Night'
+                    ELSE 'Day'
+                END AS period,
+                COUNT(*) AS orders,
+                ROUND(AVG(gmv), 2) AS aov,
+                ROUND(
+                    100.0 * COUNT(*) FILTER (
+                        WHERE delivered_minutes <= promised_minutes
+                    ) / NULLIF(COUNT(*), 0), 2
+                ) AS on_time_percentage
+            FROM delivered_orders
+            GROUP BY period
+        """).fetchall()
+
+        # 3. City-wise performance
+        city_performance = conn.execute("""
+            SELECT
+                city_clean,
+                COUNT(*) AS orders,
+                ROUND(SUM(gmv), 2) AS gmv,
+                ROUND(AVG(gmv), 2) AS aov
+            FROM delivered_orders
+            GROUP BY city_clean
+            ORDER BY gmv DESC
+        """).fetchall()
+
+        # 4. Night repeat customers
+        repeat_rate = conn.execute("""
+            WITH night_customers AS (
+                SELECT
+                    customer_id,
+                    COUNT(*) AS night_orders
+                FROM delivered_orders
+                WHERE EXTRACT(HOUR FROM created_at_ist
+                    AT TIME ZONE 'Asia/Kolkata') < 4
+                GROUP BY customer_id
+            )
+            SELECT
+                COUNT(*) AS night_customers,
+                COUNT(*) FILTER (
+                    WHERE night_orders >= 2
+                ) AS repeat_customers,
+                ROUND(
+                    100.0 * COUNT(*) FILTER (
+                        WHERE night_orders >= 2
+                    ) / NULLIF(COUNT(*), 0), 2
+                ) AS repeat_rate
+            FROM night_customers
+        """).fetchone()
+
+        # 5. Refund performance
+        refund_performance = conn.execute("""
+            WITH refunded AS (
+                SELECT DISTINCT
+                    REPLACE(order_id, '-R', '') AS original_order_id
+                FROM refund_orders
+            )
+            SELECT
+                CASE
+                    WHEN EXTRACT(HOUR FROM d.created_at_ist
+                        AT TIME ZONE 'Asia/Kolkata') < 4
+                    THEN 'Night'
+                    ELSE 'Day'
+                END AS period,
+                COUNT(*) AS orders,
+                COUNT(*) FILTER (
+                    WHERE r.original_order_id IS NOT NULL
+                ) AS refunded_orders,
+                ROUND(
+                    100.0 * COUNT(*) FILTER (
+                        WHERE r.original_order_id IS NOT NULL
+                    ) / NULLIF(COUNT(*), 0), 2
+                ) AS refund_rate
+            FROM delivered_orders d
+            LEFT JOIN refunded r
+                ON d.order_id = r.original_order_id
+            GROUP BY period
+        """).fetchall()
+
+        # 6. Experiment performance       
+        experiment = conn.execute("""
+            SELECT
+                e.experiment_group,
+                COUNT(DISTINCT e.customer_id) AS assigned_users,
+                COUNT(d.order_id) AS night_orders,
+                ROUND(
+                    COUNT(d.order_id) * 1.0 /
+                    NULLIF(COUNT(DISTINCT e.customer_id), 0), 4
+                ) AS night_orders_per_user,
+                ROUND(AVG(d.gmv), 2) AS night_aov
+            FROM experiment_assignment e
+            LEFT JOIN delivered_orders d
+                ON e.customer_id = d.customer_id
+                AND EXTRACT(
+                    HOUR FROM d.created_at_ist
+                    AT TIME ZONE 'Asia/Kolkata'
+                ) < 4
+            GROUP BY e.experiment_group
+            ORDER BY e.experiment_group
+        """).fetchall()
+
+
+        data_context = f"""
+VERIFIED ZIPPTO ANALYTICS DATA
+
+OVERALL PERFORMANCE:
+{overall}
+
+DAY VS NIGHT:
+{time_performance}
+
+CITY PERFORMANCE:
+{city_performance}
+
+NIGHT CUSTOMER REPEAT PERFORMANCE:
+{repeat_rate}
+
+REFUND PERFORMANCE:
+{refund_performance}
+
+FREE DELIVERY EXPERIMENT:
+{experiment}
+
+IMPORTANT:
+- Night means 00:00 to 03:59 IST.
+- Data comes from the cleaned analytics database.
+- Contribution margin and fixed store costs are not included.
+- Do not invent missing figures.
+"""
+
+        print("EXPANDED ZIPPTO DATA CONTEXT:", data_context, flush=True)
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        conn.close()
+
+        # 7. Contribution margin and profitability
+    try:
+        contribution_data = get_contribution_margin()
+
+        data_context += f"""
+
+CONTRIBUTION MARGIN AND NIGHT PROFITABILITY:
+{contribution_data}
+
+IMPORTANT:
+- Variable margin includes gross margin, delivery fees,
+  rider costs and packaging costs.
+- Final night contribution deducts fixed night-store costs.
+- Use final_margin_per_order for night profitability.
+- Do not confuse variable margin with final contribution.
+"""
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unable to retrieve contribution data: {str(e)}"
+        )
+
+    try:
+        response = groq_client.chat.completions.create(
+            model="openai/gpt-oss-20b",
+            messages=[
+                {
+                    "role": "system",
+                    "content": f"""
+You are Zippto AI, a professional business analytics assistant.
+
+Use ONLY the verified data below.
+
+Rules:
+1. Never invent numbers.
+2. Explain calculations simply.
+3. Compare cities and day/night performance when relevant.
+4. Distinguish orders, customers, GMV and AOV.
+5. Say clearly when data is unavailable.
+6. Do not confuse correlation with causation.
+7. Keep answers concise and business-focused.
+8. Use ₹ for Indian Rupee values.
+
+VERIFIED DATA:
+{data_context}
+"""
+                },
+                {
+                    "role": "user",
+                    "content": request.question
+                }
+            ],
+            temperature=0.2
+        )
+
+        return {
+            "answer": response.choices[0].message.content
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/night-demand-forecast")
+def night_demand_forecast():
+    con = get_connection()
+
+    try:
+        weekly_data = con.execute("""
+            SELECT
+                CAST(
+                    DATE_TRUNC(
+                        'week',
+                        created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                    ) AS DATE
+                ) AS week_start,
+
+                COUNT(*) AS night_orders
+
+            FROM delivered_orders
+
+            WHERE CAST(
+                created_at_ist AT TIME ZONE 'Asia/Kolkata'
+                AS DATE
+            ) >= DATE '2026-09-28'
+
+            AND EXTRACT(
+                HOUR FROM created_at_ist AT TIME ZONE 'Asia/Kolkata'
+            ) BETWEEN 0 AND 3
+
+            GROUP BY week_start
+            ORDER BY week_start
+        """).fetchall()
+
+        if len(weekly_data) < 4:
+            raise HTTPException(
+                status_code=400,
+                detail="At least 4 weeks of data are required."
+            )
+
+        weekly_orders = [
+            {
+                "week_start": str(row[0]),
+                "night_orders": int(row[1])
+            }
+            for row in weekly_data
+        ]
+
+        counts = [row["night_orders"] for row in weekly_orders]
+
+        # 1. Four-week moving average forecast
+        last_four = counts[-4:]
+        moving_average_forecast = sum(last_four) / 4
+
+        # 2. Linear trend forecast
+        n = len(counts)
+        x_values = list(range(n))
+        x_mean = sum(x_values) / n
+        y_mean = sum(counts) / n
+
+        numerator = sum(
+            (x - x_mean) * (y - y_mean)
+            for x, y in zip(x_values, counts)
+        )
+
+        denominator = sum(
+            (x - x_mean) ** 2 for x in x_values
+        )
+
+        slope = numerator / denominator if denominator else 0
+
+        intercept = y_mean - slope * x_mean
+        trend_forecast = intercept + slope * n
+
+        return {
+            "weekly_orders": weekly_orders,
+            "weeks_of_data": n,
+            "average_last_four_weeks": round(
+                moving_average_forecast
+            ),
+            "linear_trend_per_week": round(slope, 2),
+            "moving_average_forecast": round(
+                moving_average_forecast
+            ),
+            "linear_trend_forecast": round(
+                max(0, trend_forecast)
+            ),
+            "forecast_note": (
+                "Directional forecast based on limited historical data. "
+                "Actual demand may vary."
+            )
+        }
 
     finally:
         con.close()
